@@ -299,6 +299,8 @@ pub enum RegistryEvent {
     ClockRate { rate: Option<u32>, forced: bool },
     /// The initial registry enumeration finished (core `done` for our sync).
     Synced,
+    /// The server refused one request; the connection still works.
+    Error(String),
     /// The server connection is gone; the table is frozen from now on.
     Disconnected(String),
 }
@@ -324,6 +326,9 @@ pub struct NodeTable {
     pub force_rate: Option<u32>,
     /// True once the first enumeration is complete.
     pub synced: bool,
+    /// The last error the server reported on the connection that did not end it, such as a
+    /// request about an object that had just gone. For diagnosis: nothing has to be done.
+    pub last_error: Option<String>,
     /// Set when the server went away; the table stops changing.
     pub disconnected: Option<String>,
     /// Incremented on every change; the change signal downstream watches.
@@ -580,6 +585,11 @@ impl NodeTable {
                 self.synced = true;
                 changed
             }
+            RegistryEvent::Error(why) => {
+                let changed = self.last_error.as_ref() != Some(&why);
+                self.last_error = Some(why);
+                changed
+            }
             RegistryEvent::Disconnected(why) => {
                 self.disconnected = Some(why);
                 true
@@ -828,6 +838,27 @@ impl Drop for PipeWireContext {
     }
 }
 
+/// `EPIPE` on Linux.
+const EPIPE: i32 = 32;
+/// libpipewire's own text for an error on its socket.
+const CONNECTION_ERROR: &str = "connection error";
+
+/// Whether an error on the core object means that nothing more will come from the server.
+///
+/// Most errors there are the server refusing one request, and the connection goes on: "unknown
+/// resource", for one, when a client was bound and dropped again before the server had read
+/// the bind. Two kinds end it:
+///
+/// - libpipewire closed its socket. That is `-EPIPE` when the server went away or removed this
+///   client, but any other failure to read or write (`-ECONNRESET`; `-EPROTO` when this
+///   process has no file descriptors left) is reported once, with the same text, and no
+///   `-EPIPE` follows it.
+/// - The server refused the sync that ends the first enumeration (`first_sync`, `None` once
+///   that is complete): its `done` will never come. `seq` is the refused request's number.
+fn ends_connection(seq: i32, res: i32, message: &str, first_sync: Option<i32>) -> bool {
+    res == -EPIPE || message == CONNECTION_ERROR || first_sync == Some(seq)
+}
+
 /// Everything below runs on the loop thread. Proxies and listeners must outlive the loop, so
 /// they are parked in holders and dropped after `run` returns.
 fn loop_thread(
@@ -996,10 +1027,11 @@ fn loop_thread(
         }
     });
 
-    // Core: `done` completes the initial sync; `error` on id 0 means we lost the server.
+    // Core: `done` completes the initial sync; `error` on id 0 may mean we lost the server.
     let sync_seq: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
     let done_seq = Rc::clone(&sync_seq);
     let done_shared = Arc::clone(&shared);
+    let err_seq = Rc::clone(&sync_seq);
     let err_shared = Arc::clone(&shared);
     let loop_weak = main_loop.downgrade();
     let _core_listener = core
@@ -1009,12 +1041,20 @@ fn loop_thread(
                 done_shared.apply(RegistryEvent::Synced);
             }
         })
-        .error(move |id, _seq, res, message| {
-            if id == pw::core::PW_ID_CORE {
-                err_shared.apply(RegistryEvent::Disconnected(format!("{message} ({res})")));
+        .error(move |id, seq, res, message| {
+            if id != pw::core::PW_ID_CORE {
+                return;
+            }
+            let why = format!("{message} ({res})");
+            let synced = err_shared.lock().synced;
+            let first_sync = if synced { None } else { err_seq.get() };
+            if ends_connection(seq, res, message, first_sync) {
+                err_shared.apply(RegistryEvent::Disconnected(why));
                 if let Some(l) = loop_weak.upgrade() {
                     l.quit();
                 }
+            } else {
+                err_shared.apply(RegistryEvent::Error(why));
             }
         })
         .register();
@@ -1213,6 +1253,7 @@ fn loop_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{Loopback, wait_for};
 
     fn added(id: u32, props: &[(&str, &str)]) -> RegistryEvent {
         RegistryEvent::Added {
@@ -1452,6 +1493,48 @@ mod tests {
         assert!(!t.apply(added(1, &[("media.class", "Audio/Source")])));
         assert_eq!(t.generation, g);
         assert_eq!(t.disconnected.as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn an_error_is_kept_and_the_table_goes_on() {
+        let mut t = NodeTable::default();
+        assert!(t.apply(RegistryEvent::Error("unknown resource 12 (-2)".into())));
+        assert!(!t.apply(RegistryEvent::Error("unknown resource 12 (-2)".into())));
+        assert_eq!(t.last_error.as_deref(), Some("unknown resource 12 (-2)"));
+        assert!(t.disconnected.is_none());
+        assert!(t.apply(added(1, &[("media.class", "Audio/Source")])));
+        assert!(t.apply(RegistryEvent::Synced));
+    }
+
+    #[test]
+    fn only_a_closed_socket_or_a_refused_first_sync_ends_the_connection() {
+        const SYNC: i32 = 7;
+        let first = Some(SYNC);
+        // (request, code, text, the first sync if it is still awaited, ends the connection)
+        let cases = [
+            // The server went away or removed this client.
+            (3, -32, "connection error", None, true),
+            (3, -32, "connection error", first, true),
+            (3, -32, "some other text", None, true),
+            // The socket failed in another way: ECONNRESET, EPROTO, ENOMEM.
+            (3, -104, "connection error", None, true),
+            (3, -71, "connection error", first, true),
+            (3, -12, "connection error", None, true),
+            // One request was refused, while the first sync is awaited and after it.
+            (9, -2, "unknown resource 12 op:7", first, false),
+            (9, -2, "unknown resource 12 op:7", None, false),
+            (9, -13, "no permission to call method 6", None, false),
+            // The first sync itself was refused; a later one is one refused request.
+            (SYNC, -13, "no permission to call method 2", first, true),
+            (SYNC, -13, "no permission to call method 2", None, false),
+        ];
+        for (seq, res, message, first_sync, ends) in cases {
+            assert_eq!(
+                ends_connection(seq, res, message, first_sync),
+                ends,
+                "{message} ({res}), request {seq}, first sync {first_sync:?}"
+            );
+        }
     }
 
     #[test]
@@ -1850,5 +1933,36 @@ mod tests {
             let ctx = PipeWireContext::connect().expect("PipeWire server running");
             assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
         }
+    }
+
+    /// Needs a running PipeWire session with `pw-cli` and `pw-loopback`. Another client connects
+    /// and leaves while our loop thread is held up (it needs the table this test has locked), so
+    /// the thread binds a client that has gone. The server refuses that, and the connection goes
+    /// on: a source made afterwards is still seen.
+    #[test]
+    #[ignore = "needs PipeWire, pw-cli and pw-loopback; makes and removes its own virtual source"]
+    fn live_a_refused_request_does_not_end_the_connection() {
+        let name = format!("dmn-test-refused-{}", std::process::id());
+        let ctx = PipeWireContext::connect().expect("PipeWire server running");
+        assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
+
+        let held = ctx.shared.lock();
+        let visitor = std::process::Command::new("pw-cli")
+            .args(["info", "0"])
+            .output()
+            .expect("pw-cli on PATH");
+        assert!(visitor.status.success());
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        wait_for("the refusal", Duration::from_secs(2), || {
+            let table = ctx.nodes();
+            table.last_error.is_some() || table.disconnected.is_some()
+        });
+        assert_eq!(ctx.nodes().disconnected, None);
+
+        let _source = Loopback::new(&name);
+        wait_for("source in the table", Duration::from_secs(3), || {
+            ctx.nodes().sources().any(|n| n.name == name)
+        });
     }
 }
