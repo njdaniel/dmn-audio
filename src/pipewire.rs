@@ -327,7 +327,9 @@ pub struct NodeTable {
     /// True once the first enumeration is complete.
     pub synced: bool,
     /// The last error the server reported on the connection that did not end it, such as a
-    /// request about an object that had just gone. For diagnosis: nothing has to be done.
+    /// request about an object that had just gone. For diagnosis. A stream that never leaves
+    /// `Connecting` may find its reason here: the server refusing to create its node (a client
+    /// without the permission) is not reported on the stream.
     pub last_error: Option<String>,
     /// Set when the server went away; the table stops changing.
     pub disconnected: Option<String>,

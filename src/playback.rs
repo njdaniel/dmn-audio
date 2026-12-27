@@ -25,7 +25,9 @@
 //! callback plays nothing (a zero-length buffer) until it matches. A stream that settles on
 //! something else is an error ([`PlaybackError::RateMismatch`]), never audio at another speed.
 
+use std::cell::Cell;
 use std::ffi::CString;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -36,7 +38,9 @@ use pw::spa;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
-use crate::capture::{CaptureState, enum_format_pod, stop_result, update_stream_props};
+use crate::capture::{
+    CaptureState, NODE_REMOVED, enum_format_pod, node_removed, stop_result, update_stream_props,
+};
 use crate::pipewire::{Command, NodeTable, PipeWireContext};
 use crate::source::AudioError;
 
@@ -403,6 +407,19 @@ impl PlaybackStatus {
         }
     }
 
+    /// The server removed the stream's node: nothing is played any more. An unplugged sink or
+    /// an error that already stands is kept as the reason.
+    fn node_removed(&self) {
+        self.running.store(false, Ordering::Release);
+        self.format_cleared();
+        if !matches!(
+            self.state(),
+            CaptureState::Disconnected | CaptureState::Error
+        ) {
+            self.set_error(NODE_REMOVED.to_owned());
+        }
+    }
+
     /// Why nothing is being played, when the reason is an error and not a wait.
     fn failure(&self) -> Option<PlaybackError> {
         if self.state() != CaptureState::Error {
@@ -581,7 +598,7 @@ pub(crate) struct LoopPlayback {
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
     status: Arc<PlaybackStatus>,
-    connected: bool,
+    linked: Rc<Cell<bool>>,
 }
 
 impl LoopPlayback {
@@ -614,17 +631,23 @@ impl LoopPlayback {
             .register()
             .map_err(|e| e.to_string())?;
 
+        let linked = Rc::new(Cell::new(false));
+        let state_linked = Rc::clone(&linked);
         let state_status = Arc::clone(&spec.status);
         let format_status = Arc::clone(&spec.status);
         let events_listener = stream
             .add_local_listener::<()>()
-            .state_changed(move |_, _, _old, new| match new {
+            .state_changed(move |stream, _, _old, new| match new {
                 pw::stream::StreamState::Streaming => state_status.stream_streaming(),
                 pw::stream::StreamState::Connecting | pw::stream::StreamState::Paused => {
                     state_status.stream_waiting()
                 }
                 pw::stream::StreamState::Error(why) => state_status.set_error(why),
-                pw::stream::StreamState::Unconnected => {}
+                pw::stream::StreamState::Unconnected => {
+                    if node_removed(state_linked.get(), stream.node_id()) {
+                        state_status.node_removed()
+                    }
+                }
             })
             .param_changed(move |_, _, id, param| {
                 if id != spa::param::ParamType::Format.as_raw() {
@@ -650,7 +673,7 @@ impl LoopPlayback {
             _events: events_listener,
             stream,
             status: spec.status,
-            connected: false,
+            linked,
         })
     }
 
@@ -691,7 +714,7 @@ impl LoopPlayback {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
-        self.connected = true;
+        self.linked.set(true);
         self.status.set_state(CaptureState::Connecting);
         Ok(())
     }
@@ -707,10 +730,9 @@ impl LoopPlayback {
     fn unlink(&mut self) {
         // A reconnect renegotiates the format, so the old verdict must not carry over.
         self.status.connection_reset();
-        if self.connected {
+        if self.linked.replace(false) {
             // After this returns the data thread no longer calls `playback_process`.
             let _ = self.stream.disconnect();
-            self.connected = false;
         }
     }
 }
@@ -1132,6 +1154,33 @@ mod tests {
         assert_eq!(st.underruns(), 0, "and the writer is idle again");
     }
 
+    /// The server removed the stream's node. It must not go on looking like a wait, and it must not
+    /// hide a reason that is already known.
+    #[test]
+    fn a_removed_node_is_an_error_unless_the_reason_is_already_known() {
+        let st = status();
+        st.requested_rate.store(48_000, Ordering::Relaxed);
+        st.format_settled(48_000, 1, AudioFormat::F32LE);
+        st.stream_streaming();
+        st.stream_waiting();
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Error);
+        assert_eq!(st.playing_rate(), None);
+        assert!(matches!(st.failure(), Some(PlaybackError::Stream(why)) if why == NODE_REMOVED));
+
+        st.set_state(CaptureState::Disconnected);
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Disconnected, "the sink is gone");
+
+        st.connection_reset();
+        st.format_settled(44_100, 1, AudioFormat::F32LE);
+        st.node_removed();
+        assert!(matches!(
+            st.failure(),
+            Some(PlaybackError::RateMismatch { .. })
+        ));
+    }
+
     /// PipeWire reports the format first and `Paused` and `Streaming` after it. A stream that
     /// settled on the wrong format still gets there, and must not look healthy when it does.
     #[test]
@@ -1321,7 +1370,7 @@ mod tests {
     mod live {
         use super::*;
         use crate::mic::MicCapture;
-        use crate::testutil::{Loopback, peak, wait_for};
+        use crate::testutil::{Loopback, destroy_own_node, peak, wait_for};
         use crate::{CaptureTarget, PipeWireContext};
         use std::process::Command as Proc;
 
@@ -1628,6 +1677,43 @@ mod tests {
             play.stop().unwrap();
             mic_a.stop().unwrap();
             mic_b.stop().unwrap();
+        }
+
+        /// Needs a running PipeWire session with `pw-loopback` and `pw-cli`. The server removes the
+        /// playback's node: the status says so, the connection goes on, and
+        /// starting again on it works.
+        #[test]
+        #[ignore = "needs PipeWire, pw-loopback and pw-cli; plays only to a sink it creates"]
+        fn live_a_node_removed_by_the_server_is_an_error_and_starting_again_works() {
+            let name = format!("dmn-test-removed-play-{}", std::process::id());
+            let sink_name = format!("{name}-sink");
+            let ctx = Arc::new(PipeWireContext::connect().expect("PipeWire running"));
+            assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
+            let _sink = Loopback::new(&name);
+            wait_for("sink in the table", Duration::from_secs(3), || {
+                ctx.nodes().sinks().any(|n| n.name == sink_name)
+            });
+            let target = SinkTarget::Named(sink_name.clone());
+            let mut play = Playback::new(Arc::clone(&ctx), target, 48_000, 1_000).unwrap();
+            let st = play.status();
+            let _writer = play.start().unwrap();
+            play.wait_streaming(Duration::from_secs(3)).unwrap();
+
+            destroy_own_node(PLAYBACK_NODE_NAME, Some(&sink_name));
+            wait_for("the error", Duration::from_secs(2), || {
+                st.state() == CaptureState::Error
+            });
+            assert_eq!(st.last_error().as_deref(), Some(NODE_REMOVED));
+            assert_eq!(st.playing_rate(), None);
+            assert_eq!(ctx.nodes().disconnected, None);
+
+            play.stop().unwrap();
+            let mut writer = play.start().unwrap();
+            play.wait_streaming(Duration::from_secs(3)).unwrap();
+            writer.write(&[0.0; 4_800]);
+            wait_for("the ring to be read", Duration::from_secs(2), || {
+                st.played() == 4_800
+            });
         }
     }
 }
