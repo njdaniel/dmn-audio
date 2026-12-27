@@ -17,7 +17,9 @@
 //! listener owns the only `FrameSink`, so frames keep flowing into the same ring across
 //! reconnects.
 
+use std::cell::Cell;
 use std::ffi::CString;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -92,7 +94,9 @@ pub enum CaptureState {
     Streaming,
     /// The target went away; waiting for it to come back.
     Disconnected,
-    /// PipeWire reported an error; see [`CaptureStatus::last_error`].
+    /// PipeWire reported an error or removed the stream's node; see
+    /// [`CaptureStatus::last_error`]. After a removal nothing brings this stream back unless its
+    /// target goes and returns; a new one can be opened on the same [`PipeWireContext`].
     Error,
 }
 
@@ -208,6 +212,18 @@ impl CaptureStatus {
     /// Buffers dropped because the negotiated format was not 16 kHz mono F32.
     pub fn bad_format_buffers(&self) -> u64 {
         self.bad_format_buffers.load(Ordering::Relaxed)
+    }
+
+    /// The server removed the stream's node. An unplugged target or an error that already
+    /// stands is kept as the reason.
+    fn node_removed(&self) {
+        self.set_format_ok(false);
+        if !matches!(
+            self.state(),
+            CaptureState::Disconnected | CaptureState::Error
+        ) {
+            self.set_error(NODE_REMOVED.to_owned());
+        }
     }
 
     pub(crate) fn set_format_ok(&self, ok: bool) {
@@ -486,7 +502,7 @@ pub(crate) struct LoopCapture {
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
     status: Arc<CaptureStatus>,
-    connected: bool,
+    linked: Rc<Cell<bool>>,
 }
 
 impl LoopCapture {
@@ -516,11 +532,13 @@ impl LoopCapture {
             .register()
             .map_err(|e| e.to_string())?;
 
+        let linked = Rc::new(Cell::new(false));
+        let state_linked = Rc::clone(&linked);
         let state_status = Arc::clone(&spec.status);
         let format_status = Arc::clone(&spec.status);
         let events_listener = stream
             .add_local_listener::<()>()
-            .state_changed(move |_, _, _old, new| match new {
+            .state_changed(move |stream, _, _old, new| match new {
                 pw::stream::StreamState::Streaming => {
                     state_status.set_state(CaptureState::Streaming)
                 }
@@ -530,7 +548,11 @@ impl LoopCapture {
                     }
                 }
                 pw::stream::StreamState::Error(why) => state_status.set_error(why),
-                pw::stream::StreamState::Unconnected => {}
+                pw::stream::StreamState::Unconnected => {
+                    if node_removed(state_linked.get(), stream.node_id()) {
+                        state_status.node_removed()
+                    }
+                }
             })
             .param_changed(move |_, _, id, param| {
                 if id != spa::param::ParamType::Format.as_raw() {
@@ -575,7 +597,7 @@ impl LoopCapture {
             _events: events_listener,
             stream,
             status: spec.status,
-            connected: false,
+            linked,
         })
     }
 
@@ -615,7 +637,7 @@ impl LoopCapture {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
-        self.connected = true;
+        self.linked.set(true);
         self.status.set_state(CaptureState::Connecting);
         Ok(())
     }
@@ -624,10 +646,9 @@ impl LoopCapture {
         // A reconnect renegotiates the format, so the old verdict must not carry over into the
         // new stream's first buffers.
         self.status.set_format_ok(false);
-        if self.connected {
+        if self.linked.replace(false) {
             // After this returns the data thread no longer calls `process`.
             let _ = self.stream.disconnect();
-            self.connected = false;
         }
     }
 }
@@ -646,6 +667,20 @@ pub(crate) struct OpenSpec {
     /// Set `node.dont-fallback` / `node.dont-reconnect` (interviewer streams).
     pub(crate) strict: bool,
     pub(crate) status: Arc<CaptureStatus>,
+}
+
+/// What a stream's status says once the server has removed its node.
+pub(crate) const NODE_REMOVED: &str = "PipeWire removed the stream's node";
+
+/// Whether a stream that became `Unconnected` did so because the server removed its node: by
+/// hand (`pw-cli destroy`), or because the session manager gave the stream up. It is not
+/// connected again by itself and the connection goes on, so only the stream can say it.
+///
+/// `linked` is false while this side has not connected the stream or is disconnecting it. When
+/// the whole connection ends, the stream still has its node's id, and
+/// [`crate::NodeTable::disconnected`] is what says so.
+pub(crate) fn node_removed(linked: bool, node_id: u32) -> bool {
+    linked && node_id == pw::constants::ID_ANY
 }
 
 /// `SPA_PARAM_EnumFormat` with one fixed choice: F32LE, `rate` Hz, mono. PipeWire's adapter
@@ -863,6 +898,39 @@ impl Drop for PipeWireSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connected_stream_without_a_node_lost_it_to_the_server() {
+        let gone = pw::constants::ID_ANY;
+        assert!(node_removed(true, gone));
+        assert!(
+            !node_removed(false, gone),
+            "not connected, or unlinked here"
+        );
+        assert!(!node_removed(true, 42), "the whole connection ended");
+        assert!(!node_removed(false, 42));
+    }
+
+    #[test]
+    fn a_removed_node_is_an_error_unless_the_reason_is_already_known() {
+        let st = CaptureStatus::default();
+        st.set_format_ok(true);
+        st.set_state(CaptureState::Streaming);
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Error);
+        assert_eq!(st.last_error().as_deref(), Some(NODE_REMOVED));
+        assert!(!st.format_ok());
+
+        let st = CaptureStatus::default();
+        st.set_state(CaptureState::Disconnected);
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Disconnected);
+        assert_eq!(st.last_error(), None);
+
+        st.set_error("target not found".into());
+        st.node_removed();
+        assert_eq!(st.last_error().as_deref(), Some("target not found"));
+    }
     use crate::frames::frame_channel;
     use crate::pipewire::RegistryEvent;
 
@@ -1177,6 +1245,7 @@ mod tests {
 
     mod live {
         use super::*;
+        use crate::testutil::{Loopback, destroy_own_node};
         use std::process::{Child, Command as Proc};
         use std::time::Instant;
 
@@ -1394,6 +1463,47 @@ mod tests {
             assert!(n >= 15, "about 25 frames in 0.5 s, got {n}");
             assert_eq!(status.state(), CaptureState::Idle, "stop closes the stream");
             assert_eq!(status.mode(), CaptureMode::None);
+        }
+
+        /// Needs a running PipeWire session with `pw-loopback` and `pw-cli`. The server removes the
+        /// capture's node: the status says so, the connection goes on, and
+        /// a new source on it works.
+        #[test]
+        #[ignore = "needs PipeWire, pw-loopback and pw-cli; makes and removes its own virtual source"]
+        fn live_a_node_removed_by_the_server_is_an_error_and_a_new_source_works() {
+            let name = format!("dmn-test-removed-src-{}", std::process::id());
+            let ctx = Arc::new(PipeWireContext::connect().expect("PipeWire running"));
+            assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
+            let _source = Loopback::new(&name);
+            wait_for("source in the table", Duration::from_secs(3), || {
+                ctx.nodes().sources().any(|n| n.name == name)
+            });
+            let target = CaptureTarget::Mic(Some(name.clone()));
+            let mut src = PipeWireSource::new(Arc::clone(&ctx), Source::You, target);
+            let st = src.status();
+            let (sink, _frames) = crate::frame_channel(Source::You, 100);
+            src.start(sink).unwrap();
+            wait_for("streaming", Duration::from_secs(3), || {
+                st.state() == CaptureState::Streaming
+            });
+
+            destroy_own_node("dmn.you", Some(&name));
+            wait_for("the error", Duration::from_secs(2), || {
+                st.state() == CaptureState::Error
+            });
+            assert_eq!(st.last_error().as_deref(), Some(NODE_REMOVED));
+            assert_eq!(ctx.nodes().disconnected, None);
+
+            src.stop().unwrap();
+            let target = CaptureTarget::Mic(Some(name.clone()));
+            let mut src = PipeWireSource::new(Arc::clone(&ctx), Source::You, target);
+            let st = src.status();
+            let (sink, mut frames) = crate::frame_channel(Source::You, 100);
+            src.start(sink).unwrap();
+            wait_for("streaming again", Duration::from_secs(3), || {
+                st.state() == CaptureState::Streaming
+            });
+            assert!(!collect(&mut frames, Duration::from_millis(500)).is_empty());
         }
     }
 }

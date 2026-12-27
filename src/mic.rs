@@ -27,6 +27,8 @@
 //! callback copies nothing until it matches. A stream that settles on something else is an
 //! error ([`MicError::RateMismatch`]), never other-rate samples in the ring.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -40,8 +42,8 @@ use std::ffi::CString;
 use std::sync::atomic::AtomicBool;
 
 use crate::capture::{
-    Action, CaptureState, CaptureTarget, Reattach, enum_format_pod, stop_result,
-    update_stream_props,
+    Action, CaptureState, CaptureTarget, NODE_REMOVED, Reattach, enum_format_pod, node_removed,
+    stop_result, update_stream_props,
 };
 use crate::pipewire::{Command, PipeWireContext};
 use crate::source::AudioError;
@@ -325,6 +327,19 @@ impl MicStatus {
         }
     }
 
+    /// The server removed the stream's node: nothing is delivered any more. An unplugged device
+    /// or an error that already stands is kept as the reason.
+    fn node_removed(&self) {
+        self.running.store(false, Ordering::Release);
+        self.format_cleared();
+        if !matches!(
+            self.state(),
+            CaptureState::Disconnected | CaptureState::Error
+        ) {
+            self.set_error(NODE_REMOVED.to_owned());
+        }
+    }
+
     /// Why nothing is being delivered, when the reason is an error and not a wait.
     fn failure(&self) -> Option<MicError> {
         if self.state() != CaptureState::Error {
@@ -470,7 +485,7 @@ pub(crate) struct LoopMic {
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
     status: Arc<MicStatus>,
-    connected: bool,
+    linked: Rc<Cell<bool>>,
 }
 
 impl LoopMic {
@@ -503,17 +518,23 @@ impl LoopMic {
             .register()
             .map_err(|e| e.to_string())?;
 
+        let linked = Rc::new(Cell::new(false));
+        let state_linked = Rc::clone(&linked);
         let state_status = Arc::clone(&spec.status);
         let format_status = Arc::clone(&spec.status);
         let events_listener = stream
             .add_local_listener::<()>()
-            .state_changed(move |_, _, _old, new| match new {
+            .state_changed(move |stream, _, _old, new| match new {
                 pw::stream::StreamState::Streaming => state_status.stream_streaming(),
                 pw::stream::StreamState::Connecting | pw::stream::StreamState::Paused => {
                     state_status.stream_waiting()
                 }
                 pw::stream::StreamState::Error(why) => state_status.set_error(why),
-                pw::stream::StreamState::Unconnected => {}
+                pw::stream::StreamState::Unconnected => {
+                    if node_removed(state_linked.get(), stream.node_id()) {
+                        state_status.node_removed()
+                    }
+                }
             })
             .param_changed(move |_, _, id, param| {
                 if id != spa::param::ParamType::Format.as_raw() {
@@ -539,7 +560,7 @@ impl LoopMic {
             _events: events_listener,
             stream,
             status: spec.status,
-            connected: false,
+            linked,
         })
     }
 
@@ -575,7 +596,7 @@ impl LoopMic {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
-        self.connected = true;
+        self.linked.set(true);
         self.status.set_state(CaptureState::Connecting);
         Ok(())
     }
@@ -591,10 +612,9 @@ impl LoopMic {
     fn unlink(&mut self) {
         // A reconnect renegotiates the format, so the old verdict must not carry over.
         self.status.connection_reset();
-        if self.connected {
+        if self.linked.replace(false) {
             // After this returns the data thread no longer calls `mic_process`.
             let _ = self.stream.disconnect();
-            self.connected = false;
         }
     }
 }
@@ -964,6 +984,30 @@ mod tests {
         assert_eq!(st.delivered_rate(), None, "a reconnect shuts the gate");
     }
 
+    /// The server removed the stream's node. It must not go on looking like a wait, and it must not
+    /// hide a reason that is already known.
+    #[test]
+    fn a_removed_node_is_an_error_unless_the_reason_is_already_known() {
+        let st = status();
+        st.requested_rate.store(48_000, Ordering::Relaxed);
+        st.format_settled(48_000, 1, AudioFormat::F32LE);
+        st.stream_streaming();
+        st.stream_waiting();
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Error);
+        assert_eq!(st.delivered_rate(), None);
+        assert!(matches!(st.failure(), Some(MicError::Stream(why)) if why == NODE_REMOVED));
+
+        st.set_state(CaptureState::Disconnected);
+        st.node_removed();
+        assert_eq!(st.state(), CaptureState::Disconnected, "unplugged");
+
+        st.connection_reset();
+        st.format_settled(44_100, 1, AudioFormat::F32LE);
+        st.node_removed();
+        assert!(matches!(st.failure(), Some(MicError::RateMismatch { .. })));
+    }
+
     /// PipeWire reports the format first and `Paused` and `Streaming` after it. A stream that
     /// settled on the wrong format still gets there, and must not look healthy when it does.
     #[test]
@@ -1165,7 +1209,7 @@ mod tests {
 
     mod live {
         use super::*;
-        use crate::testutil::{Loopback, peak, wait_for};
+        use crate::testutil::{Loopback, destroy_own_node, peak, wait_for};
         use std::process::Command as Proc;
 
         /// Play a 440 Hz tone for `secs` into the node named `target`; the tone is generated in
@@ -1351,6 +1395,39 @@ mod tests {
             let _ = tone.wait();
             assert_tone_at(&heard, 16_000, 1.0, "converted to 16 kHz");
             mic.stop().unwrap();
+        }
+
+        /// Needs a running PipeWire session with `pw-loopback` and `pw-cli`. The server removes the
+        /// capture's node: the status says so, the connection goes on, and
+        /// starting again on it works.
+        #[test]
+        #[ignore = "needs PipeWire, pw-loopback and pw-cli; makes and removes its own virtual source"]
+        fn live_a_node_removed_by_the_server_is_an_error_and_starting_again_works() {
+            let name = format!("dmn-test-removed-mic-{}", std::process::id());
+            let ctx = Arc::new(PipeWireContext::connect().expect("PipeWire running"));
+            assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
+            let _source = Loopback::new(&name);
+            wait_for("source in the table", Duration::from_secs(3), || {
+                ctx.nodes().sources().any(|n| n.name == name)
+            });
+            let target = CaptureTarget::Mic(Some(name.clone()));
+            let mut mic = MicCapture::new(Arc::clone(&ctx), target, 48_000, 1_000).unwrap();
+            let st = mic.status();
+            let _reader = mic.start().unwrap();
+            mic.wait_streaming(Duration::from_secs(3)).unwrap();
+
+            destroy_own_node(MIC_NODE_NAME, Some(&name));
+            wait_for("the error", Duration::from_secs(2), || {
+                st.state() == CaptureState::Error
+            });
+            assert_eq!(st.last_error().as_deref(), Some(NODE_REMOVED));
+            assert_eq!(st.delivered_rate(), None);
+            assert_eq!(ctx.nodes().disconnected, None);
+
+            mic.stop().unwrap();
+            let mut reader = mic.start().unwrap();
+            mic.wait_streaming(Duration::from_secs(3)).unwrap();
+            assert!(!drain(&mut reader, Duration::from_millis(500)).is_empty());
         }
     }
 }

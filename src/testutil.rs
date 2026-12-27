@@ -1,5 +1,5 @@
-//! Helpers the tests of `mic.rs` and `playback.rs` share: measuring a tone's pitch, and a silent
-//! virtual device pair made with `pw-loopback`. Test builds only.
+//! Helpers the live tests share: measuring a tone's pitch, a silent virtual device pair made with
+//! `pw-loopback`, and removing a stream's node from the graph. Test builds only.
 
 use std::process::Command as Proc;
 use std::time::{Duration, Instant};
@@ -75,4 +75,29 @@ pub(crate) fn wait_for(what: &str, dur: Duration, mut ok: impl FnMut() -> bool) 
 /// The loudest sample.
 pub(crate) fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0, |p, s| p.max(s.abs()))
+}
+
+/// Remove one of a test's own nodes from the graph, as the server or a session manager can: the
+/// one called `node` whose `target.object` is `target`. Panics, and removes nothing, unless
+/// exactly one node fits, so that it never takes another program's.
+pub(crate) fn destroy_own_node(node: &str, target: Option<&str>) {
+    let pw_cli = |args: &[&str]| {
+        let out = Proc::new("pw-cli").args(args).output();
+        let out = out.expect("pw-cli on PATH");
+        assert!(out.status.success(), "pw-cli {args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut wanted = vec![format!("node.name = \"{node}\"")];
+    wanted.extend(target.map(|t| format!("target.object = \"{t}\"")));
+    let nodes = pw_cli(&["ls", "Node"]);
+    let ids: Vec<&str> = nodes
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("id ")?.split(',').next())
+        .filter(|id| {
+            let info = pw_cli(&["info", id]);
+            wanted.iter().all(|w| info.contains(w))
+        })
+        .collect();
+    assert_eq!(ids.len(), 1, "nodes with {wanted:?}: {ids:?}");
+    pw_cli(&["destroy", ids[0]]);
 }

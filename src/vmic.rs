@@ -44,6 +44,8 @@
 //! [`TAP_TARGET_BACKLOG_MS`] so the pass-through never lags; a full ring drops the newest
 //! microphone samples, never the speech. Both callbacks still allocate, lock and log nothing.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,7 +55,7 @@ use pw::spa;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
-use crate::capture::enum_format_pod;
+use crate::capture::{NODE_REMOVED, enum_format_pod, node_removed};
 use crate::pipewire::{Command, PipeWireContext};
 use crate::source::AudioError;
 
@@ -582,7 +584,7 @@ pub enum VmicState {
     Ready,
     /// Something is linked and samples are being pulled.
     Streaming,
-    /// PipeWire reported an error; see [`VmicStatus::last_error`].
+    /// PipeWire reported an error or removed the node; see [`VmicStatus::last_error`].
     Error,
 }
 
@@ -661,6 +663,14 @@ impl VmicStatus {
 
     fn set_state(&self, s: VmicState) {
         self.state.store(s.to_u8(), Ordering::Release);
+    }
+
+    /// The server removed the stream's node. An error that already stands is kept as the reason.
+    fn node_removed(&self) {
+        self.format_ok.store(false, Ordering::Release);
+        if self.state() != VmicState::Error {
+            self.set_error(NODE_REMOVED.to_owned());
+        }
     }
 
     pub(crate) fn set_error(&self, why: String) {
@@ -798,17 +808,23 @@ fn status_listener(
     stream: &pw::stream::StreamRc,
     status: &Arc<VmicStatus>,
     want_rate: u32,
+    linked: &Rc<Cell<bool>>,
 ) -> Result<pw::stream::StreamListener<()>, String> {
+    let state_linked = Rc::clone(linked);
     let state_status = Arc::clone(status);
     let format_status = Arc::clone(status);
     stream
         .add_local_listener::<()>()
-        .state_changed(move |_, _, _old, new| match new {
+        .state_changed(move |stream, _, _old, new| match new {
             pw::stream::StreamState::Streaming => state_status.set_state(VmicState::Streaming),
             pw::stream::StreamState::Paused => state_status.set_state(VmicState::Ready),
             pw::stream::StreamState::Connecting => state_status.set_state(VmicState::Connecting),
             pw::stream::StreamState::Error(why) => state_status.set_error(why),
-            pw::stream::StreamState::Unconnected => {}
+            pw::stream::StreamState::Unconnected => {
+                if node_removed(state_linked.get(), stream.node_id()) {
+                    state_status.node_removed()
+                }
+            }
         })
         .param_changed(move |_, _, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
@@ -849,6 +865,7 @@ pub(crate) struct LoopTap {
     _process: pw::stream::StreamListener<TapInlet>,
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
+    linked: Rc<Cell<bool>>,
     status: Arc<VmicStatus>,
 }
 
@@ -881,7 +898,8 @@ impl LoopTap {
             .process(tap_process)
             .register()
             .map_err(|e| e.to_string())?;
-        let events_listener = status_listener(&stream, &spec.status, spec.rate)?;
+        let linked = Rc::new(Cell::new(false));
+        let events_listener = status_listener(&stream, &spec.status, spec.rate, &linked)?;
         let pod = enum_format_pod(spec.rate)?;
         let mut params = [spa::pod::Pod::from_bytes(&pod).ok_or("bad EnumFormat pod")?];
         stream
@@ -894,11 +912,13 @@ impl LoopTap {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
+        linked.set(true);
         spec.status.set_state(VmicState::Connecting);
         Ok(Self {
             _process: process_listener,
             _events: events_listener,
             stream,
+            linked,
             status: spec.status,
         })
     }
@@ -907,6 +927,7 @@ impl LoopTap {
 impl Drop for LoopTap {
     fn drop(&mut self) {
         self.status.format_ok.store(false, Ordering::Release);
+        self.linked.set(false);
         // After this returns the data thread no longer calls `tap_process`.
         let _ = self.stream.disconnect();
         self.status.set_state(VmicState::Idle);
@@ -924,6 +945,7 @@ pub(crate) struct LoopVmic {
     _process: pw::stream::StreamListener<Outlet>,
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
+    linked: Rc<Cell<bool>>,
     status: Arc<VmicStatus>,
 }
 
@@ -963,7 +985,8 @@ impl LoopVmic {
             .process(process)
             .register()
             .map_err(|e| e.to_string())?;
-        let events_listener = status_listener(&stream, &spec.status, spec.rate)?;
+        let linked = Rc::new(Cell::new(false));
+        let events_listener = status_listener(&stream, &spec.status, spec.rate, &linked)?;
 
         let pod = enum_format_pod(spec.rate)?;
         let mut params = [spa::pod::Pod::from_bytes(&pod).ok_or("bad EnumFormat pod")?];
@@ -976,6 +999,7 @@ impl LoopVmic {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
+        linked.set(true);
         spec.status.set_state(VmicState::Connecting);
 
         let tap = spec.tap.and_then(|(tap_spec, writer)| {
@@ -994,6 +1018,7 @@ impl LoopVmic {
             _process: process_listener,
             _events: events_listener,
             stream,
+            linked,
             status: spec.status,
         })
     }
@@ -1002,6 +1027,7 @@ impl LoopVmic {
 impl Drop for LoopVmic {
     fn drop(&mut self) {
         self.status.format_ok.store(false, Ordering::Release);
+        self.linked.set(false);
         // After this returns the data thread no longer calls `process`; destroying the stream
         // (the fields drop next) removes the node from the graph.
         let _ = self.stream.disconnect();
@@ -1342,6 +1368,21 @@ impl Drop for VirtualMic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_node_is_an_error_unless_the_reason_is_already_known() {
+        let st = VmicStatus::default();
+        st.format_ok.store(true, Ordering::Release);
+        st.set_state(VmicState::Streaming);
+        st.node_removed();
+        assert_eq!(st.state(), VmicState::Error);
+        assert_eq!(st.last_error().as_deref(), Some(NODE_REMOVED));
+        assert!(!st.format_ok.load(Ordering::Acquire));
+
+        st.set_error("refused".into());
+        st.node_removed();
+        assert_eq!(st.last_error().as_deref(), Some("refused"));
+    }
 
     #[test]
     fn underrun_emits_silence_and_counts_only_while_speaking() {
@@ -1690,6 +1731,7 @@ mod tests {
 
     mod live {
         use super::*;
+        use crate::testutil::{Loopback, destroy_own_node, wait_for};
         use std::io::Read as _;
         use std::process::{Command as Proc, Stdio};
 
@@ -2139,6 +2181,56 @@ mod tests {
             assert_eq!(mic.stats().pulled, 0);
             mic.close().expect("close");
             assert_eq!(node_count(), 0);
+        }
+
+        /// Needs a running PipeWire session with `pw-loopback`, `pw-cli` and `pw-dump`. The server
+        /// removes the pass-through's capture, then the virtual microphone: the status says so,
+        /// the connection goes on, and opening again on it works.
+        #[test]
+        #[ignore = "needs PipeWire, pw-loopback, pw-cli and pw-dump; makes and removes its own virtual sources"]
+        fn live_a_node_removed_by_the_server_is_an_error_and_opening_again_works() {
+            let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let name = format!("dmn-test-removed-tap-{}", std::process::id());
+            let ctx = connect();
+            let _source = Loopback::new(&name);
+            wait_for("source in the table", Duration::from_secs(3), || {
+                ctx.nodes().sources().any(|n| n.name == name)
+            });
+            let open = || {
+                let passthrough = Passthrough {
+                    target: Some(name.clone()),
+                    on: true,
+                };
+                let rate = ctx.nodes().graph_rate();
+                let mic = VirtualMic::open_passthrough(Arc::clone(&ctx), rate, passthrough);
+                let mic = mic.expect("vmic opens");
+                wait_for("the pass-through", Duration::from_secs(3), || {
+                    mic.passthrough_stats().map(|s| s.state) == Some(VmicState::Streaming)
+                });
+                mic
+            };
+            let mut mic = open();
+            destroy_own_node(TAP_NODE_NAME, Some(&name));
+            wait_for("the pass-through's error", Duration::from_secs(2), || {
+                mic.passthrough_error().as_deref() == Some(NODE_REMOVED)
+            });
+            assert_ne!(
+                mic.status().state(),
+                VmicState::Error,
+                "a stream of its own"
+            );
+
+            destroy_own_node(VMIC_NODE_NAME, None);
+            wait_for("the error", Duration::from_secs(2), || {
+                mic.status().state() == VmicState::Error
+            });
+            assert_eq!(mic.status().last_error().as_deref(), Some(NODE_REMOVED));
+            let err = mic.drain(Duration::from_secs(1));
+            assert!(err.is_ok(), "nothing was written: {err:?}");
+            mic.close().expect("close");
+            assert_eq!(ctx.nodes().disconnected, None);
+
+            open().close().expect("close");
         }
     }
 }

@@ -36,7 +36,9 @@
 //! which ([`StreamError::RateMismatch`], [`StreamError::ChannelMismatch`],
 //! [`StreamError::Format`]), never samples in another format.
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -47,7 +49,7 @@ use pw::spa;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
-use crate::capture::{CaptureState, stop_result, update_stream_props};
+use crate::capture::{CaptureState, NODE_REMOVED, node_removed, stop_result, update_stream_props};
 use crate::mic::{MIC_MAX_RATE, MIC_MIN_RATE};
 use crate::pipewire::{AppStream, Command, NodeTable, PipeWireContext};
 use crate::source::AudioError;
@@ -763,7 +765,7 @@ pub(crate) struct LoopStream {
     _events: pw::stream::StreamListener<()>,
     stream: pw::stream::StreamRc,
     status: Arc<StreamStatus>,
-    connected: bool,
+    linked: Rc<Cell<bool>>,
     /// Set once the target is gone: this stream is never connected again.
     retired: bool,
     // Must remain last: Rust drops fields in declaration order.
@@ -806,17 +808,23 @@ impl LoopStream {
             .register()
             .map_err(|e| e.to_string())?;
 
+        let linked = Rc::new(Cell::new(false));
+        let state_linked = Rc::clone(&linked);
         let state_status = Arc::clone(&spec.status);
         let format_status = Arc::clone(&spec.status);
         let events_listener = stream
             .add_local_listener::<()>()
-            .state_changed(move |_, _, _old, new| match new {
+            .state_changed(move |stream, _, _old, new| match new {
                 pw::stream::StreamState::Streaming => state_status.stream_streaming(),
                 pw::stream::StreamState::Connecting | pw::stream::StreamState::Paused => {
                     state_status.stream_waiting()
                 }
                 pw::stream::StreamState::Error(why) => state_status.stream_error(why),
-                pw::stream::StreamState::Unconnected => {}
+                pw::stream::StreamState::Unconnected => {
+                    if node_removed(state_linked.get(), stream.node_id()) {
+                        state_status.stream_error(NODE_REMOVED.to_owned())
+                    }
+                }
             })
             .param_changed(move |_, _, id, param| {
                 if id != spa::param::ParamType::Format.as_raw() {
@@ -842,7 +850,7 @@ impl LoopStream {
             _events: events_listener,
             stream,
             status: spec.status,
-            connected: false,
+            linked,
             retired: false,
             _close_ack: close_ack,
         })
@@ -895,7 +903,7 @@ impl LoopStream {
                 &mut params,
             )
             .map_err(|e| e.to_string())?;
-        self.connected = true;
+        self.linked.set(true);
         self.status.set_state(CaptureState::Connecting);
         Ok(())
     }
@@ -921,10 +929,9 @@ impl LoopStream {
 
     fn unlink(&mut self) {
         self.status.connection_reset();
-        if self.connected {
+        if self.linked.replace(false) {
             // After this returns the data thread no longer calls `stream_process`.
             let _ = self.stream.disconnect();
-            self.connected = false;
         }
     }
 }
@@ -1918,6 +1925,7 @@ mod tests {
 
     mod live {
         use super::*;
+        use crate::testutil::destroy_own_node;
         use std::process::{Child, Command as Proc, Stdio};
 
         const RATE: u32 = 48_000;
@@ -2251,6 +2259,64 @@ mod tests {
                 Duration::from_secs(3),
                 || capture_ports() == base_ports && capture_nodes() == base_nodes,
             );
+        }
+
+        /// Needs a running PipeWire session with `pw-loopback` and `pw-cli`. The server removes the
+        /// capture's node, not the stream it
+        /// captures: the status says so, the connection goes on, and starting again on it works.
+        #[test]
+        #[ignore = "needs PipeWire, pw-loopback and pw-cli; plays only silence into a sink it creates"]
+        fn live_a_node_removed_by_the_server_is_an_error_and_starting_again_works() {
+            let name = format!("dmn-test-removed-app-{}", std::process::id());
+            let ctx = Arc::new(PipeWireContext::connect().expect("PipeWire running"));
+            assert!(ctx.wait_for_sync(Duration::from_secs(2)).synced);
+            let device = StereoLoopback::new(&name);
+            let app = format!("{name}-app");
+            let player = Proc::new("pw-loopback")
+                .args(["-n", &app, "-m", "[ FL FR ]"])
+                .arg(format!(
+                    "--capture-props=media.class=Audio/Sink node.name={app}-sink"
+                ))
+                .arg(format!(
+                    "--playback-props=node.name={app} target.object={}",
+                    device.sink
+                ))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("pw-loopback on PATH");
+            let _players = Players(vec![player]);
+            let serial = || {
+                let table = ctx.nodes();
+                let stream = table.streams().find(|s| s.node_name == app)?;
+                stream.serial.as_ref()?.parse::<u64>().ok()
+            };
+            wait_for("the application's stream", Duration::from_secs(3), || {
+                serial().is_some()
+            });
+            let serial = serial().unwrap();
+            let mut capture = StreamCapture::new(Arc::clone(&ctx), serial, RATE, 2, 1_000).unwrap();
+            let st = capture.status();
+            let _reader = capture.start().unwrap();
+            capture.wait_streaming(Duration::from_secs(3)).unwrap();
+
+            destroy_own_node(STREAM_NODE_NAME, Some(&serial.to_string()));
+            wait_for("the error", Duration::from_secs(2), || {
+                st.state() == CaptureState::Error
+            });
+            assert!(!st.target_gone(), "the application still plays");
+            assert!(matches!(
+                capture.wait_streaming(Duration::ZERO),
+                Err(StreamError::Stream(why)) if why == NODE_REMOVED
+            ));
+            assert_eq!(ctx.nodes().disconnected, None);
+
+            capture.stop().unwrap();
+            let mut reader = capture.start().unwrap();
+            capture.wait_streaming(Duration::from_secs(3)).unwrap();
+            wait_for("samples", Duration::from_secs(2), || {
+                reader.pop(&mut [0.0; 960]) > 0
+            });
         }
     }
 }
